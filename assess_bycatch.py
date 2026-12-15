@@ -119,21 +119,23 @@ def update_phylo_data(
                         threads
                         )
 
-    updated_jplace = ppb.seqs_to_tree(
+    jplace_edpl_pairs = ppb.seqs_to_tree(
                             start_time,
                             outdir,
                             diag_db,
                             threads
                             )
 
-    # print(updated_jplace)
+    # print(jplace_edpl_pairs)
+    # print(outdir)
+    # print(backup_dir)
     # sys.exit()
-    epb.summarize_eval_phylo(
+
+    epb.eval_entire_transcriptome(
             start_time,
-            backup_dir,
-            outdir,
-            updated_jplace,
+            jplace_edpl_pairs,
             taxon_name,
+            outdir,
             delim)
 
     sys.exit()
