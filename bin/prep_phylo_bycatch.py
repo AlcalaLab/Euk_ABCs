@@ -118,13 +118,17 @@ def seqs_to_ref_tree(
 
     updated_tree_dir = f'{outdir}Phylogeny_Based/Updated_Phylogenies/'
     jplace_dir = f'{outdir}Phylogeny_Based/JPlace_Files/'
+    edpl_dir = f'{outdir}Phylogeny_Based/EDPL_Files/'
 
     jplace_file = f'{query_aln.rpartition("/")[-1].rpartition(".")[0]}.EPAng.jplace'
     out_jplace = jplace_file.replace('.fasta_Ref.Aln.','.Ref_Aln.')
+    edpl_file = jplace_file.replace('.jplace','.EDPL.')
     out_newick = out_jplace.replace(".jplace",".newick")
 
     Path(updated_tree_dir).mkdir(exist_ok = True, parents = True)
     Path(jplace_dir).mkdir(exist_ok = True, parents = True)
+    Path(edpl_dir).mkdir(exist_ok = True, parents = True)
+
     # apples_cmd = 'run_apples.py -p ' \
     #             f'-T {threads} ' \
     #             f'-t {ref_tree} ' \
@@ -140,7 +144,15 @@ def seqs_to_ref_tree(
                 f'-q {query_aln} ' \
                 f'-w {jplace_dir}'
 
-    gappa_cmd = 'gappa ' \
+    gappa_edpl_cmd = 'gappa ' \
+        'examine ' \
+        'edpl ' \
+        f'--threads {threads} ' \
+        f'--jplace-path {jplace_dir}{out_jplace} ' \
+        f'--file-prefix {edpl_file} ' \
+        f'--out-dir {edpl_dir}'
+
+    gappa_tree_cmd = 'gappa ' \
                 'examine ' \
                 'graft ' \
                 '--fully-resolve ' \
@@ -159,14 +171,21 @@ def seqs_to_ref_tree(
         os.system(f'rm {jplace_dir}epa_*log')
         os.system(f'mv {jplace_dir}epa_result.jplace {jplace_dir}{out_jplace}')
 
-    if not check_file_exists(f'{updated_tree_dir}{out_newick}'):
+    if not check_file_exists(f'{edpl_dir}{edpl_file}edpl_list.csv'):
         subprocess.run(
-            gappa_cmd,
+            gappa_edpl_cmd,
             shell = True,
             stdout = subprocess.PIPE,
             stderr = subprocess.PIPE)
 
-    return f'{jplace_dir}{out_jplace}'
+    if not check_file_exists(f'{updated_tree_dir}{out_newick}'):
+        subprocess.run(
+            gappa_tree_cmd,
+            shell = True,
+            stdout = subprocess.PIPE,
+            stderr = subprocess.PIPE)
+
+    return (f'{jplace_dir}{out_jplace}', f'{edpl_dir}{edpl_file}edpl_list.csv')
 
 
 def seqs_to_tree(
