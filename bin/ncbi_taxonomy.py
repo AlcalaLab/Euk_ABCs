@@ -1,46 +1,75 @@
 #!/usr/bin/env python3
 
-from ete4 import NCBITaxa
+import sys
 from pathlib import Path
+from ete4 import NCBITaxa
 
 
 ncbi = NCBITaxa()
+
 
 def make_unclassified(label: str) -> str:
     if label.startswith('Unclassified_'):
         return label
 
-    else:
-        return f'Unclassified_{label}'
+    return f'Unclassified_{label}'
 
 
-def make_fallback_lineage(include_species: bool = False, eukaryotic: bool = True, num_ranks: int = 8) -> str:
-    if include_species:
-        ranks_count = num_ranks
-
-    else:
-        ranks_count = num_ranks - 1
+def make_default_lineage(include_species: bool = False, eukaryotic: bool = True, num_ranks: int = 3) -> str:
+    ranks_count = num_ranks if include_species else max(1, num_ranks)
 
     if eukaryotic:
-        levels = ['Eukaryota', 'Eukaryota_incertae_sedis'] + ['Unclassified_Eukaryota_incertae_sedis'] * ranks_count
+        levels = ['Eukaryota', 'Eukaryota_incertae_sedis', 'Eukaryota_incertae_sedis'] + ['Unclassified_Eukaryota_incertae_sedis'] * ranks_count
 
     else:
-        levels = ['Unclassified'] * (ranks_count + 2)
+        levels = ['Unclassified'] * (ranks_count + 3)
 
     return ';'.join(levels)
 
 
+def first_lineage_match(
+        all_lineage_names: list,
+        clade_dict: dict) -> str | None:
+
+    matched_lineage = None
+
+    for lineage_name in reversed(all_lineage_names):
+        if lineage_name in clade_dict:
+            matched_lineage = clade_dict[lineage_name]
+            break
+
+    return matched_lineage
+
+
 def resolve_to_taxid(taxon_name: str, include_species: bool = False, eukaryotic: bool = True) -> int | None:
-    if include_species:
-        query_taxon_name = taxon_name.replace('_',' ')
+    parts = taxon_name.replace('_', ' ').strip().split()
+    if not parts:
+        return None
+
+    # quick check on the name to ensure the functions receive the expected
+    if not include_species and len(parts) >= 2:
+        query_taxon_name = ' '.join(parts[:-1])
+
     else:
-        query_taxon_name = ' '.join(taxon_name.replace('_',' ').split(' ')[:-1])
+        query_taxon_name = ' '.join(parts)
 
     taxid_dict = ncbi.get_name_translator([query_taxon_name])
 
-    if not taxid_dict and 'Candidatus' in taxon_name:
-        query_taxon_name = query_taxon_name.replace('Candidatus ','')
-        taxid_dict = ncbi.get_name_translator([query_taxon_name])
+    if not taxid_dict and 'Candidatus' in query_taxon_name:
+        stripped_name = query_taxon_name.replace('Candidatus ', '').strip()
+
+        taxid_dict = ncbi.get_name_translator([stripped_name])
+
+        if stripped_name in taxid_dict:
+            query_taxon_name = stripped_name
+
+    # if the genus lookup failed, try the full species string
+    if not taxid_dict and not include_species and len(parts) >= 2:
+        full_name = ' '.join(parts)
+        taxid_dict = ncbi.get_name_translator([full_name])
+
+        if full_name in taxid_dict:
+            query_taxon_name = full_name
 
     if query_taxon_name in taxid_dict and taxid_dict[query_taxon_name]:
         taxids = taxid_dict[query_taxon_name]
@@ -51,7 +80,6 @@ def resolve_to_taxid(taxon_name: str, include_species: bool = False, eukaryotic:
         if eukaryotic:
             for tid in taxids:
                 lineage_names = set(ncbi.get_taxid_translator(ncbi.get_lineage(tid)).values())
-
                 if 'Eukaryota' in lineage_names:
                     return tid
 
@@ -63,123 +91,76 @@ def resolve_to_taxid(taxon_name: str, include_species: bool = False, eukaryotic:
 def prep_deep_taxonomy(
         all_lineage_names: list,
         rank_to_names: dict,
-        include_species: bool = False) -> list[str]:
-
-    if include_species:
-        ranks_to_extract = ['phylum', 'class', 'order', 'family', 'genus', 'species']
-
-    else:
-        ranks_to_extract = ['phylum', 'class', 'order', 'family', 'genus']
+        eukaryotic: bool = True) -> list[str]:
 
     valid_supergroups = {
-        'Opisthokonta': 'Opisthokonta',
-        'Amoebozoa': 'Amoebozoa',
-        'Apusomonadida': 'Apusomonadida',
-        'Breviatea': 'Breviatea',
-        'Amorphea': 'Amorphea',
-        'Sar': 'SAR',
-        'Archaeplastida': 'Archaeplastida',
-        'Glaucocystophyceae': 'Archaeplastida',
-        'Viridiplantae': 'Archaeplastida',
-        'Rhodelphida': 'Archaeplastida',
-        'Rhodophyta': 'Archaeplastida',
-        'Excavata': 'Excavata',
-        'Discoba': 'Discoba',
-        'Metamonada': 'Metamonada',
-        'Cryptophyceae': 'Cryptista',
-        'Cryptista': 'Cryptista',
-        'Haptista': 'Haptista',
-        'CRuMs': 'CRuMs',
-        'Provora': 'Provora',
-        'Hemimastigophora': 'Hemimastigophora',
-        'Ancyromonadida': 'Ancyromonadida',
-        'Malawimonadida': 'Malawimonadida',
-        'Microheliella': 'Cryptista',
-        'Palpitomonas': 'Cryptista'}
+        'Opisthokonta': 'Opisthokonta', 'Amoebozoa': 'Amoebozoa', 'Apusomonadida': 'Apusomonadida',
+        'Breviatea': 'Breviatea', 'Amorphea': 'Amorphea', 'Sar': 'SAR', 'Archaeplastida': 'Archaeplastida',
+        'Glaucocystophyceae': 'Archaeplastida', 'Viridiplantae': 'Archaeplastida',
+        'Rhodelphida': 'Archaeplastida', 'Rhodophyta': 'Archaeplastida', 'Excavata': 'Excavata',
+        'Discoba': 'Discoba', 'Metamonada': 'Metamonada', 'Cryptophyceae': 'Cryptista',
+        'Cryptista': 'Cryptista', 'Haptista': 'Haptista', 'CRuMs': 'CRuMs', 'Provora': 'Provora',
+        'Hemimastigophora': 'Hemimastigophora', 'Ancyromonadida': 'Ancyromonadida',
+        'Malawimonadida': 'Malawimonadida', 'Microheliella': 'Cryptista', 'Palpitomonas': 'Cryptista'}
 
+    valid_subgroups = {'Stramenopiles': 'Stramenopiles', 'Alveolata': 'Alveolata',
+        'Rhizaria': 'Rhizaria', 'Holozoa': 'Holozoa', 'Holomycota': 'Holomycota',
+        'Metazoa': 'Holozoa', 'Choanoflagellata': 'Holozoa', 'Filasterea': 'Holozoa',
+        'Ichthyosporea': 'Holozoa', 'Pluriformea': 'Holozoa', 'Fungi': 'Holomycota',
+        'Rotosphaerida': 'Holomycota', 'Aphelidiomycota': 'Holomycota',
+        'Microsporidia': 'Holomycota', 'Discosea': 'Discosea', 'Evosea': 'Evosea',
+        'Tubulinea': 'Tubulinea', 'Chloroplastida': 'Chloroplastida', 'Viridiplantae': 'Chloroplastida',
+        'Rhodophyta': 'Rhodophyta', 'Glaucocystophyceae': 'Glaucophyta', 'Glaucophyta': 'Glaucophyta',
+        'Rhodelphida': 'Rhodelphida', 'Euglenozoa': 'Euglenozoa', 'Heterolobosea': 'Heterolobosea',
+        'Jakobida': 'Jakobida', 'Parabasalia': 'Parabasalia', 'Fornicata': 'Fornicata',
+        'Preaxostyla': 'Preaxostyla', 'Haptophyta': 'Haptophyta', 'Centroplasthelida': 'Centroplasthelida',
+        'Cryptophyceae': 'Cryptophyceae', 'Katablepharidophyta': 'Katablepharidophyta',
+        'Telonemia': 'Telonemia', 'Nebulidia': 'Nebulidia', 'Nibbleridia': 'Nibbleridia',
+        'Ancyromonadidae': 'Ancyromonadidae', 'Planomonadidae': 'Planomonadidae'}
 
-    valid_subgroups = {
-        # SAR subgroups
-        'Stramenopiles': 'Stramenopiles',
-        'Alveolata': 'Alveolata',
-        'Rhizaria': 'Rhizaria',
+    opisthokont_subclades = {
+        'Metazoa': 'Metazoa', 'Choanoflagellata': 'Choanoflagellata',
+        'Filasterea': 'Filasterea', 'Ichthyosporea': 'Ichthyosporea',
+        'Pluriformea': 'Pluriformea', 'Fungi': 'Fungi', 'Rotosphaerida': 'Rotosphaerida',
+        'Aphelidiomycota': 'Aphelidiomycota', 'Microsporidia': 'Microsporidia'}
 
-        # Amorphea subgroups
-        'Metazoa': 'Metazoa',
-        'Fungi': 'Fungi',
-        'Choanoflagellata': 'Choanoflagellata',
-        'Rotosphaerida': 'Rotosphaerida',
-        'Filasterea': 'Filasterea',
-        'Ichthyosporea': 'Ichthyosporea',
-        'Pluriformea': 'Pluriformea',
-        'Aphelidiomycota': 'Aphelidiomycota',
-        'Microsporidia': 'Microsporidia',
-        'Discosea': 'Discosea',
-        'Evosea': 'Evosea',
-        'Tubulinea': 'Tubulinea',
-
-        # Archaeplastida subgroups
-        'Chloroplastida': 'Chloroplastida',
-        'Viridiplantae': 'Chloroplastida',
-        'Rhodophyta': 'Rhodophyta',
-        'Glaucocystophyceae': 'Glaucophyta',
-        'Glaucophyta': 'Glaucophyta',
-        'Rhodelphida': 'Rhodelphida',
-
-        # Discoba / Metamonada / Excavata subgroups
-        'Euglenozoa': 'Euglenozoa',
-        'Heterolobosea': 'Heterolobosea',
-        'Jakobida': 'Jakobida',
-        'Parabasalia': 'Parabasalia',
-        'Fornicata': 'Fornicata',
-        'Preaxostyla': 'Preaxostyla',
-
-        # Haptista / Cryptista subgroups
-        'Haptophyta': 'Haptophyta',
-        'Centroplasthelida': 'Centroplasthelida',
-        'Cryptophyceae': 'Cryptophyceae',
-        'Katablepharidophyta': 'Katablepharidophyta',
-
-        # "Orphan" subgroups
-        'Telonemia': 'Telonemia',
-        'Nebulidia': 'Nebulidia',
-        'Nibbleridia': 'Nibbleridia',
-        'Ancyromonadidae': 'Ancyromonadidae',
-        'Planomonadidae': 'Planomonadidae'}
-
-
-    # Infers the domain
-    if 'domain' in rank_to_names.keys():
+    if 'domain' in rank_to_names:
         domain = rank_to_names['domain']
 
-    elif eukaryotic and 'domain' not in rank_to_names.keys():
-        domain = rank_to_names['domain']
+    elif 'Eukaryota' in all_lineage_names:
+        domain = 'Eukaryota'
+
+    elif 'Bacteria' in all_lineage_names:
+        domain = 'Bacteria'
+
+    elif 'Archaea' in all_lineage_names:
+        domain = 'Archaea'
 
     else:
-        domain = 'Unclassified'
-
+        domain = 'Eukaryota' if eukaryotic else 'Unclassified'
 
     if domain == 'Eukaryota':
-        subgroup = None
-
-        # Grab the corresponding supergroup name, otherwise return incertae sedis.
-        # adds 'Eukaryota_' at the beginning for easier processing with Gappa
-        supergroup = next(
-            (valid_supergroups[lineage_name] for lineage_name in reversed(all_lineage_names) if lineage_name in valid_supergroups),
-            'Eukaryota_incertae_sedis')
+        supergroup = first_lineage_match(all_lineage_names, valid_supergroups)
+        if not supergroup:
+            supergroup = 'Eukaryota_incertae_sedis'
 
         if supergroup != 'Eukaryota_incertae_sedis':
-            subgroup = next(
-                (valid_subgroups[lineage_name] for lineage_name in reversed(all_lineage_names) if lineage_name in valid_subgroups),
-                f'{supergroup}_incertae_sedis')
+            subgroup = first_lineage_match(all_lineage_names, valid_subgroups)
+            if not subgroup:
+                subgroup = f'{supergroup}_incertae_sedis'
+
         else:
             subgroup = 'Eukaryota_incertae_sedis'
 
+        if subgroup in ('Holozoa', 'Holomycota') and 'phylum' not in rank_to_names:
+            subclade = first_lineage_match(all_lineage_names, opisthokont_subclades)
+
+            if subclade:
+                rank_to_names['phylum'] = subclade
+
     elif domain in ['Bacteria', 'Archaea']:
-        # add the 'Kingdom' level in place of supergroup for prokaryotes
-        if 'kingdom' in rank_to_names.keys():
-            supergroup = rank_to_names['kingdom']
-            subgroup = rank_to_names['phylum']
+        supergroup = rank_to_names.get('kingdom', f'Unclassified_{domain}')
+        subgroup = rank_to_names.get('phylum', make_unclassified(supergroup))
 
     else:
         supergroup = domain
@@ -199,26 +180,27 @@ def get_reduced_taxonomy(
     else:
         ranks_to_extract = ['phylum', 'class', 'genus']
 
-    taxid = resolve_to_taxid(taxon_name, eukaryotic = eukaryotic)
+    taxid = resolve_to_taxid(taxon_name, include_species=include_species, eukaryotic=eukaryotic)
 
     if taxid is None:
-        return make_fallback_lineage(include_species, eukaryotic, len(ranks_to_extract))
+        return make_default_lineage(include_species, eukaryotic, len(ranks_to_extract))
 
     try:
         lineage_ids = ncbi.get_lineage(taxid)
-
     except ValueError:
-        return make_fallback_lineage(include_species, eukaryotic)
+        return make_default_lineage(include_species, eukaryotic, len(ranks_to_extract))
 
     taxid_rank_names = ncbi.get_taxid_translator(lineage_ids)
-
     taxid_rank_levels = ncbi.get_rank(lineage_ids)
 
     all_lineage_names = [taxid_rank_names[tid] for tid in lineage_ids]
-
     rank_to_names = {rank: taxid_rank_names[tid] for tid, rank in taxid_rank_levels.items() if rank != 'no rank'}
 
-    reduced_taxonomy = prep_deep_taxonomy(all_lineage_names, rank_to_names)
+    # replace crappy 'bigrya' class with the order name instead
+    if rank_to_names.get('class') == 'Bigyra' and 'order' in rank_to_names:
+        rank_to_names['class'] = rank_to_names['order']
+
+    reduced_taxonomy = prep_deep_taxonomy(all_lineage_names, rank_to_names, eukaryotic=eukaryotic)
 
     if reduced_taxonomy[0] in ['Bacteria', 'Archaea']:
         ranks_to_extract.pop(0)
@@ -227,7 +209,6 @@ def get_reduced_taxonomy(
     last_known_rank = reduced_taxonomy[-1]
 
     for rank in ranks_to_extract:
-
         rank_name = rank_to_names.get(rank)
         if rank_name:
             reduced_taxonomy.append(rank_name)
@@ -244,6 +225,7 @@ def get_ncbi_txmy(
         eukaryotic: bool = True):
 
     txnmy_db = {}
+
     fixed_names = {
         'Brandtodinium_nutriculum': 'Zooxanthella_nutriculum',
         'Spironema_cf_multiciliatum': 'Spironema_multiciliatum',
@@ -254,21 +236,16 @@ def get_ncbi_txmy(
         print('preparing NCBI taxonomy database')
         ncbi.update_taxonomy_database()
 
-    for taxon_name in taxon_list:
-        if taxon_name in fixed_names:
-            taxon_name = fixed_names[taxon_name]
-
-        euk = True
-
-        if taxon_name.count("_") == 0:
-            taxon_name += '_sp'
-
-        if 'Candidatus' in taxon_name:
+    for orig_taxon_name in taxon_list:
+        lookup_name = fixed_names.get(orig_taxon_name, orig_taxon_name)
+        if 'Candidatus' in lookup_name:
             euk = False
+        else:
+            euk = eukaryotic
 
-        txnmy_db[taxon_name] = get_reduced_taxonomy(
-                                taxon_name,
-                                include_species,
-                                euk)
+        txnmy_db[orig_taxon_name] = get_reduced_taxonomy(
+            lookup_name,
+            include_species,
+            euk)
 
     return txnmy_db
