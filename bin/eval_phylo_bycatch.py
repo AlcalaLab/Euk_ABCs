@@ -39,7 +39,7 @@ class BycatchConfig:
     min_inferred_depth: int = 1
     min_confident_orfs: int = 10
     collapse_prok: bool = True
-    min_bycatch_gfs: int = 3
+    min_bycatch_gfs: int = 5
     min_bycatch_prop: float = 0.025
     sample_min_bycatch_gfs: int = 5
     sample_min_bycatch_prop: float = 0.03
@@ -437,7 +437,6 @@ def infer_sister_txmy(
 
     unique_taxa = [t for t in str(clade_taxa).split(';') if t]
 
-    # large boolean check...
     if (sister_taxon
         and sister_taxon in leaf_txmy_dict
         and best_dist is not None
@@ -663,34 +662,103 @@ def check_lineage_rank(rank: str) -> bool:
     return True
 
 
-def collect_ref_lineages(
-        phylo_abc_df: pd.DataFrame,
-        taxon_name: str) -> list:
-    '''Collect unique 6-rank reference lineages observed in Sister_Clade_Taxa and Sister_Taxon, excluding query.'''
-
-    query_norm = taxon_name.replace('_', ' ').strip().lower()
+def build_txmy_dict(phylo_abc_df: pd.DataFrame) -> dict:
+    '''Fetch 6-rank NCBI lineages for all unique reference taxa in Sister_Clade_Taxa and Sister_Taxon.'''
     ref_taxa = set()
 
     if 'Sister_Clade_Taxa' in phylo_abc_df.columns:
         for val in phylo_abc_df['Sister_Clade_Taxa'].dropna():
             for ref_taxon in str(val).split(';'):
-                cleaned = ref_taxon.strip()
+                cleaned = ref_taxon
                 if cleaned and cleaned not in ('Unknown', 'Unmapped'):
-                    if cleaned.replace('_', ' ').strip().lower() != query_norm:
-                        ref_taxa.add(cleaned)
+                    ref_taxa.add(cleaned)
 
     if 'Sister_Taxon' in phylo_abc_df.columns:
         for val in phylo_abc_df['Sister_Taxon'].dropna():
-            cleaned = str(val).strip()
+            cleaned = str(val)
             if cleaned and cleaned not in ('Unknown', 'Unmapped'):
-                if cleaned.replace('_', ' ').strip().lower() != query_norm:
-                    ref_taxa.add(cleaned)
+                ref_taxa.add(cleaned)
 
     if not ref_taxa:
-        return []
+        return {}
 
-    txmy_map = nt.get_ncbi_txmy(sorted(ref_taxa))
-    return [str(txmy).split(';') for txmy in txmy_map.values() if txmy]
+    return nt.get_ncbi_txmy(sorted(ref_taxa))
+
+
+def collect_ref_lineages(
+        phylo_abc_df: pd.DataFrame,
+        taxon_name: str,
+        txmy_dict: dict = None) -> list:
+    '''Collect unique 6-rank reference lineages observed in Sister_Clade_Taxa and Sister_Taxon, excluding query.'''
+
+    query_norm = taxon_name.replace('_', ' ').strip().lower()
+
+    if txmy_dict is None:
+        txmy_dict = build_txmy_dict(phylo_abc_df)
+
+    return [
+        str(txmy).split(';')
+        for taxon, txmy in txmy_dict.items()
+        if txmy and taxon.replace('_', ' ').strip().lower() != query_norm]
+
+
+def refine_opisthokonta(
+        major_clade: str,
+        sister_taxa_str: str,
+        sister_taxon: str,
+        txmy_dict: dict) -> str:
+    '''Refine Holozoa -> Metazoa or Holomycota -> Fungi when consolidating to kingdom level
+    and all resolved sister tips belong exclusively to Metazoa or Fungi.'''
+
+    non_metazoan_holozoa = frozenset({
+        'choanoflagellata', 'filasterea', 'ichthyosporea', 'pluriformea'})
+
+    non_fungal_holomycota = frozenset({
+        'rotosphaerida', 'nuclearia', 'fonticula', 'cristidiscoidea'})
+
+    if not txmy_dict or major_clade not in ('Holozoa', 'Holomycota'):
+        return major_clade
+
+    tips = [t.strip() for t in str(sister_taxa_str).split(';') if t.strip() and t.strip() not in ('Unknown', 'Unmapped')]
+
+    if not tips and sister_taxon and sister_taxon not in ('Unknown', 'Unmapped'):
+        tips = [sister_taxon]
+
+    tip_lineages = [txmy_dict[tip].split(';') for tip in tips if tip in txmy_dict and txmy_dict[tip]]
+    if not tip_lineages:
+        return major_clade
+
+    if major_clade == 'Holozoa':
+        for lineage in tip_lineages:
+            if len(lineage) < 4:
+                return major_clade
+
+            if lineage[2] != 'Holozoa':
+                return major_clade
+
+            minor_clade = lineage[3].strip().lower()
+
+            if not check_lineage_rank(lineage[3]) or minor_clade in non_metazoan_holozoa:
+                return major_clade
+
+        return 'Metazoa'
+
+    if major_clade == 'Holomycota':
+        for lineage in tip_lineages:
+            if len(lineage) < 4:
+                return major_clade
+
+            if lineage[2] != 'Holomycota':
+                return major_clade
+
+            minor_clade = lineage[3].strip().lower()
+
+            if not check_lineage_rank(lineage[3]) or minor_clade in non_fungal_holomycota:
+                return major_clade
+
+        return 'Fungi'
+
+    return major_clade
 
 
 def get_deeper_rank(
@@ -742,7 +810,7 @@ def check_target_lineage(
 
     for k, v in default_clade_ranks.items():
         if k in lineage_ranks:
-            target_idx = v
+            target_idx = lineage_ranks.index(k)
             break
 
     base_idx = 0
@@ -766,18 +834,45 @@ def check_target_lineage(
     return domain, 0, True, used_deeper_rank
 
 
-def infer_taxon_bins(domain_clade, ranks: list, rank_idx: int, collapse_prok: bool) -> str:
-    '''Extract taxon bin at rank_idx, collapsing Bacteria/Archaea to Domain when requested.'''
+def infer_taxon_bins(
+        domain_clade,
+        ranks: list,
+        rank_idx: int,
+        collapse_prok: bool,
+        sister_taxa_str: str = '',
+        sister_taxon: str = '',
+        txmy_dict: dict = None,
+        eval_level: str = '') -> str:
+    '''Extract taxon bin at rank_idx, collapsing Bacteria/Archaea to Domain when requested
+    and resolving Metazoa / Fungi when consolidating or falling back from Minor (rank_idx=3).'''
 
     if collapse_prok and domain_clade in ('Archaea', 'Bacteria'):
         return domain_clade
+
+    if (eval_level == 'Clade_Aware'
+            and rank_idx == 3
+            and len(ranks) > 2
+            and ranks[2].strip() in ('Holozoa', 'Holomycota')):
+        return refine_opisthokonta(
+            ranks[2].strip(),
+            sister_taxa_str,
+            sister_taxon,
+            txmy_dict)
 
     if check_lineage_rank(ranks[rank_idx]):
         return ranks[rank_idx].strip()
 
     for idx in range(rank_idx - 1, -1, -1):
         if check_lineage_rank(ranks[idx]):
-            return ranks[idx].strip()
+            txmy_bin = ranks[idx].strip()
+            if rank_idx == 3 and idx == 2 and txmy_bin in ('Holozoa', 'Holomycota'):
+                txmy_bin = refine_opisthokonta(
+                    txmy_bin,
+                    sister_taxa_str,
+                    sister_taxon,
+                    txmy_dict)
+
+            return txmy_bin
 
     return "Unresolved"
 
@@ -791,12 +886,24 @@ def classify_query_orf(
     is_eukaryotic: bool,
     domain_only_host: bool,
     cfg: BycatchConfig,
-    query_ancestors: set = frozenset()) -> tuple:
+    query_ancestors: set = frozenset(),
+    sister_taxa_str: str = '',
+    sister_taxon: str = '',
+    txmy_dict: dict = None,
+    eval_level: str = '') -> tuple:
     '''Return (origin, domain_group, taxon_bin) for one ORF at a given evaluation level.'''
 
     domain_clade = ranks[0]
 
-    taxon_bin = infer_taxon_bins(domain_clade, ranks, rank_idx, cfg.collapse_prok)
+    taxon_bin = infer_taxon_bins(
+        domain_clade,
+        ranks,
+        rank_idx,
+        cfg.collapse_prok,
+        sister_taxa_str,
+        sister_taxon,
+        txmy_dict,
+        eval_level)
 
     if place_qual == 'Too divergent (possible LBA)':
         return 'QC_LBA', domain_clade, taxon_bin
@@ -817,8 +924,8 @@ def classify_query_orf(
     if taxon_bin == 'Non-monophyletic' or domain_clade == 'Non-monophyletic':
         return 'QC_Non_Monophyletic', domain_clade, taxon_bin
 
-    # Unknown host classified only to Domain: retain same-domain ORFs as Expected at Domain/Clade_Aware,
-    # and mark as Unclassified_Host at shallower ranks (Deep..Genus) so endogenous genes aren't called Bycatch
+    # Unknown query classified only to Domain: retain same-domain ORFs as Expected at Domain/Clade_Aware,
+    # and mark as Unclassified_Query at shallower ranks (Deep..Genus) so endogenous genes aren't called Bycatch
     if domain_only_host:
         if rank_idx == 0:
             return 'Expected', domain_clade, taxon_bin
@@ -848,7 +955,10 @@ def get_summary_info(phylo_abc_df: pd.DataFrame):
 
         cons_lng_depth = row.Inferred_Rank_Depth
 
-        summary_info.append((lineage_smry, place_qual, cons_lng_depth, gf))
+        sis_taxa = getattr(row, 'Sister_Clade_Taxa', '')
+        sis_taxon = getattr(row, 'Sister_Taxon', '')
+
+        summary_info.append((lineage_smry, place_qual, cons_lng_depth, gf, sis_taxa, sis_taxon))
 
     return summary_info
 
@@ -857,7 +967,8 @@ def get_query_eval_levels(
         phylo_abc_df: pd.DataFrame,
         taxon_name: str,
         rank_labels: tuple,
-        cfg: BycatchConfig) -> tuple:
+        cfg: BycatchConfig,
+        txmy_dict: dict = None) -> tuple:
     '''Resolve query 6-rank lineage, domain status, deeper-rank step, and evaluation levels.'''
 
     query_lineage_ranks = list(nt.get_ncbi_txmy([taxon_name]).values())[0].split(';')
@@ -875,7 +986,7 @@ def get_query_eval_levels(
     else:
         is_eukaryotic = False
 
-    ref_lineages = collect_ref_lineages(phylo_abc_df, taxon_name) if cfg.use_deeper_rank else []
+    ref_lineages = collect_ref_lineages(phylo_abc_df, taxon_name, txmy_dict) if cfg.use_deeper_rank else []
 
     (primary_expected,
     primary_idx,
@@ -911,19 +1022,19 @@ def tally_level_bins(
         eval_level: str,
         is_eukaryotic: bool,
         domain_only_query: bool,
-        cfg: BycatchConfig) -> tuple:
+        cfg: BycatchConfig,
+        txmy_dict: dict = None) -> tuple:
     '''Tally ORF counts and unique gene families per bin at one evaluation level.'''
 
     orf_bycatch_dict = defaultdict(int)
     gf_bycatch_dict = defaultdict(set)
 
-    query_ancestors = {
-        r.strip().lower()
-        for r in query_lineage_ranks[:rank_idx]
-        if check_lineage_rank(r)}
+    seq_bins = []
 
-    for ranks, qual, depth, gf in parsed_rows:
-        eval, dom_clade, taxon_bin = classify_query_orf(
+    query_ancestors = {rank.lower() for rank in query_lineage_ranks[:rank_idx] if check_lineage_rank(rank)}
+
+    for ranks, qual, depth, gf, sis_taxa, sis_taxon in parsed_rows:
+        eval_label, dom_clade, taxon_bin = classify_query_orf(
             ranks,
             qual,
             depth,
@@ -932,9 +1043,15 @@ def tally_level_bins(
             is_eukaryotic,
             domain_only_query,
             cfg,
-            query_ancestors)
+            query_ancestors,
+            sis_taxa,
+            sis_taxon,
+            txmy_dict,
+            eval_level)
 
-        key = (eval, dom_clade, taxon_bin)
+        key = (eval_label, dom_clade, taxon_bin)
+
+        seq_bins.append(key)
 
         orf_bycatch_dict[key] += 1
 
@@ -963,16 +1080,16 @@ def tally_level_bins(
         orf_bycatch_dict[(anchor_origin, anchor_domain, anchor_bin)] = 0
 
     # Remove the non-domain level prok rows, when collapsing the prokaryotes
-    # at the domain leve. This will make the proportions more accurate when
+    # at the domain level. This will make the proportions more accurate when
     # inferring at shallower taxonomic levels
     is_euk_only_level = (cfg.collapse_prok and is_eukaryotic and eval_level != 'Domain')
 
     eval_items = []
-    for (eval, domain_clade, taxon_bin), orf_count in orf_bycatch_dict.items():
+    for (eval_label, domain_clade, taxon_bin), orf_count in orf_bycatch_dict.items():
         if not (is_euk_only_level and domain_clade in ('Archaea', 'Bacteria')):
-            eval_items.append(((eval, domain_clade, taxon_bin), orf_count))
+            eval_items.append(((eval_label, domain_clade, taxon_bin), orf_count))
 
-    return eval_items, gf_bycatch_dict
+    return eval_items, gf_bycatch_dict, seq_bins
 
 
 def classify_level_bins(
@@ -981,18 +1098,18 @@ def classify_level_bins(
         cfg: BycatchConfig) -> tuple:
     '''Apply per-bin QC filtering, sample-level bycatch tiering, and display sorting.'''
 
-    confident_total = sum(count for (eval, _, _), count in eval_items if eval in ('Expected', 'Unclassified_Query', 'Bycatch'))
+    confident_total = sum(count for (eval_label, _, _), count in eval_items if eval_label in ('Expected', 'Unclassified_Query', 'Bycatch'))
 
     emitted_rows = []
     confirmed_bycatch_orfs = 0
     confirmed_bycatch_gfs = set()
 
-    for (eval, domain_clade, taxon_bin), orf_count in eval_items:
-        unique_gfs = gf_bycatch_dict[(eval, domain_clade, taxon_bin)]
+    for (eval_label, domain_clade, taxon_bin), orf_count in eval_items:
+        unique_gfs = gf_bycatch_dict[(eval_label, domain_clade, taxon_bin)]
         gf_count = len(unique_gfs)
         raw_prop = (orf_count / confident_total) if confident_total > 0 else 0.0
 
-        if eval == 'Bycatch':
+        if eval_label == 'Bycatch':
             if taxon_bin == 'Non-monophyletic' or domain_clade == 'Non-monophyletic':
                 final_eval = 'QC_Non_Monophyletic'
 
@@ -1008,7 +1125,7 @@ def classify_level_bins(
                 confirmed_bycatch_gfs.update(unique_gfs)
 
         else:
-            final_eval = eval
+            final_eval = eval_label
 
         emitted_rows.append((final_eval, domain_clade, taxon_bin, orf_count, gf_count))
 
@@ -1120,12 +1237,110 @@ def format_level_records(
     return level_records
 
 
+def annotate_per_query_bycatch(
+        phylo_abc_df: pd.DataFrame,
+        parsed_rows: list,
+        rank_seq_evals: dict,
+        is_eukaryotic: bool,
+        cfg: BycatchConfig) -> pd.DataFrame:
+    '''Append Confirmed_Bycatch and per-rank Bycatch_Clade_<Rank> columns to phylo_abc_df,
+    keeping Bycatch_Clade_Minor aligned with Metazoa / Fungi fallback resolution.'''
+
+    rank_labels = ("Domain", "Deep", "Major", "Minor", "Shallow", "Genus")
+    num_rows = len(phylo_abc_df)
+
+    passed_bycatch_thresh = [False] * num_rows
+    rank_clade_cols = {f"Bycatch_Clade_{rank}": ["None"] * num_rows for rank in rank_labels}
+
+    ca_seq_bins, ca_bin_eval = rank_seq_evals.get("Clade_Aware", ([], {}))
+    dom_seq_bins, dom_bin_eval = rank_seq_evals.get("Domain", ([], {}))
+
+    for i in range(num_rows):
+        ranks = parsed_rows[i][0]
+        raw_dom = ranks[0].strip() if len(ranks) > 0 and ranks[0] else ""
+
+        ca_cleared = False
+        if i < len(ca_seq_bins):
+            ca_key = ca_seq_bins[i]
+            ca_cleared = (ca_bin_eval.get((ca_key[1], ca_key[2]), ca_key[0]) == "Bycatch")
+
+        dom_prok_cleared = False
+        if cfg.collapse_prok and is_eukaryotic and raw_dom in ("Archaea", "Bacteria") and i < len(dom_seq_bins):
+            dom_key = dom_seq_bins[i]
+            dom_prok_cleared = (dom_bin_eval.get((dom_key[1], dom_key[2]), dom_key[0]) == "Bycatch")
+
+        passed_bycatch_thresh[i] = bool(ca_cleared or dom_prok_cleared)
+
+        for rank_idx, rank_name in enumerate(rank_labels):
+            col_name = f"Bycatch_Clade_{rank_name}"
+            rank_val = ranks[rank_idx].strip() if rank_idx < len(ranks) and ranks[rank_idx] else ""
+
+            if rank_name not in rank_seq_evals:
+                if dom_prok_cleared:
+                    if rank_val == "Non-monophyletic":
+                        rank_clade_cols[col_name][i] = "Non-monophyletic"
+
+                    elif check_lineage_rank(rank_val):
+                        rank_clade_cols[col_name][i] = rank_val
+
+                    else:
+                        rank_clade_cols[col_name][i] = raw_dom if raw_dom else "None"
+
+                continue
+
+            seq_bins, bin_to_final = rank_seq_evals[rank_name]
+            if i >= len(seq_bins):
+                continue
+
+            orig_eval, dom_clade, taxon_bin = seq_bins[i]
+            final_eval = bin_to_final.get((dom_clade, taxon_bin), orig_eval)
+
+            prok_at_subrank = (
+                cfg.collapse_prok
+                and is_eukaryotic
+                and rank_name != "Domain"
+                and dom_clade in ("Archaea", "Bacteria"))
+
+            rank_bycatch = (final_eval == "Bycatch") or (prok_at_subrank and dom_prok_cleared)
+
+            if not rank_bycatch:
+                rank_clade_cols[col_name][i] = "None"
+
+                continue
+
+            # Preserve Metazoa / Fungi kingdom resolution when Minor fell back to Holozoa / Holomycota
+            if rank_name == "Minor" and taxon_bin in ("Metazoa", "Fungi"):
+                rank_clade_cols[col_name][i] = taxon_bin
+
+            elif rank_val == "Non-monophyletic" or taxon_bin == "Non-monophyletic":
+                rank_clade_cols[col_name][i] = "Non-monophyletic"
+
+            elif prok_at_subrank:
+                if check_lineage_rank(rank_val):
+                    rank_clade_cols[col_name][i] = rank_val
+                else:
+                    rank_clade_cols[col_name][i] = dom_clade
+
+            else:
+                rank_clade_cols[col_name][i] = taxon_bin
+
+    annotated_df = phylo_abc_df.copy()
+
+    annotated_df["Confirmed_Bycatch"] = passed_bycatch_thresh
+
+    for col_name, values in rank_clade_cols.items():
+        annotated_df[col_name] = values
+
+    return annotated_df
+
+
 def build_long_summary_report(
         phylo_abc_df,
         taxon_name: str,
         cfg: BycatchConfig = BycatchConfig(),
         out_tsv: str = None,
-        **overrides) -> pd.DataFrame:
+        annotate_per_seq: bool = False,
+        **overrides):
     '''Build a tidy, conversion-ready long-format community report across Clade_Aware and all 6 ranks.'''
 
     rank_labels = ("Domain", "Deep", "Major", "Minor", "Shallow", "Genus")
@@ -1133,8 +1348,8 @@ def build_long_summary_report(
     if overrides:
         cfg = replace(cfg, **overrides)
 
-    # for self: using a tuple here to make it easier to visually see which
-    # paremeters are being returned, given the list is long...
+    txmy_dict = build_txmy_dict(phylo_abc_df)
+
     (query_lineage_ranks,
     is_eukaryotic,
     domain_only_query,
@@ -1143,14 +1358,16 @@ def build_long_summary_report(
         phylo_abc_df,
         taxon_name,
         rank_labels,
-        cfg)
+        cfg,
+        txmy_dict)
 
     parsed_rows = get_summary_info(phylo_abc_df)
 
     output_records = []
+    rank_seq_evals = {}
 
     for eval_level, is_primary, rank_idx, expected_taxon in eval_levels:
-        eval_items, gf_bycatch_dict = tally_level_bins(
+        eval_items, gf_bycatch_dict, seq_bins = tally_level_bins(
             parsed_rows,
             query_lineage_ranks,
             expected_taxon,
@@ -1158,7 +1375,8 @@ def build_long_summary_report(
             eval_level,
             is_eukaryotic,
             domain_only_query,
-            cfg)
+            cfg,
+            txmy_dict)
 
         (emitted_rows,
          adj_confident_total,
@@ -1169,6 +1387,10 @@ def build_long_summary_report(
             eval_items,
             gf_bycatch_dict,
             cfg)
+
+        bin_to_final = {(dom_clade, taxon_bin): final_eval for final_eval, dom_clade, taxon_bin, _, _ in emitted_rows}
+
+        rank_seq_evals[eval_level] = (seq_bins, bin_to_final)
 
         output_records.extend(
             format_level_records(
@@ -1186,6 +1408,16 @@ def build_long_summary_report(
 
     final_long_df = pd.DataFrame(output_records)
 
+    if annotate_per_seq:
+        annotated_phylo_df = annotate_per_query_bycatch(
+            phylo_abc_df,
+            parsed_rows,
+            rank_seq_evals,
+            is_eukaryotic,
+            cfg)
+
+        return final_long_df, annotated_phylo_df
+
     return final_long_df
 
 
@@ -1195,13 +1427,16 @@ def finalize_summary_df(final_long_df, merged_phylo_df, out_tsv: str):
     is_clade_aware = ((valid_long_df['Eval_Rank'] == 'Clade_Aware') &
         ((valid_long_df['Bycatch_Eval'] != 'Bycatch') | (valid_long_df['Rank_Has_Bycatch'])))
 
-    is_domain_prok = (
+    is_domain_anchor = (
         (valid_long_df['Eval_Rank'] == 'Domain')
-        & (valid_long_df['Domain'].isin(['Archaea', 'Bacteria']))
+        & (valid_long_df['Bycatch_Eval'].isin(['Expected', 'Unclassified_Query'])))
+
+    is_domain_bycatch = (
+        (valid_long_df['Eval_Rank'] == 'Domain')
         & (valid_long_df['Bycatch_Eval'] == 'Bycatch')
         & (valid_long_df['Rank_Has_Bycatch']))
 
-    glmm_df = valid_long_df[is_clade_aware | is_domain_prok].copy()
+    glmm_df = valid_long_df[is_clade_aware | is_domain_anchor | is_domain_bycatch].copy()
     glmm_df.to_csv(out_tsv, index=False)
 
     merged_phylo_df.to_csv(out_tsv.replace('Summary', 'PerQuerySeq.Summary'), index = False)
@@ -1236,11 +1471,9 @@ def eval_entire_transcriptome(
     total_diag = len(jplace_edpl_dict)
 
     for key, (jplace_file, edpl_file) in jplace_edpl_dict.items():
-        print(f'[{timedelta(seconds = round(time.time()-start_time))}]  Evaluated {fin_eval} of {total_diag} Diagnostic Phylogenies',
-            end = '\r',
+        print(f'\r[{timedelta(seconds = round(time.time()-start_time))}]  Evaluated {fin_eval} of {total_diag} Diagnostic Phylogenies',
+            end = '',
             flush = True)
-
-        # print(jplace_file, edpl_file)
 
         phylo_df = verify_gene_tree_bycatch(
             jplace_file,
@@ -1254,14 +1487,15 @@ def eval_entire_transcriptome(
 
         all_summary_dfs.append(phylo_df)
 
-    print(f'[{timedelta(seconds = round(time.time()-start_time))}]  Evaluated {fin_eval} of {total_diag} Diagnostic Phylogenies\033[K')
+    print(f'\r[{timedelta(seconds = round(time.time()-start_time))}]  Evaluated {fin_eval} of {total_diag} Diagnostic Phylogenies\033[K')
 
     merged_phylo_df = pd.concat(all_summary_dfs, ignore_index = True)
 
-    final_long_df = build_long_summary_report(
+    final_long_df, annotated_phylo_df = build_long_summary_report(
         merged_phylo_df,
         taxon_name,
         cfg,
+        annotate_per_seq=True,
         **overrides)
 
-    finalize_summary_df(final_long_df, merged_phylo_df, out_tsv)
+    finalize_summary_df(final_long_df, annotated_phylo_df, out_tsv)
