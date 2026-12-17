@@ -138,7 +138,9 @@ def update_phylo_data(
             outdir,
             delim)
 
+    print('stopping before seq-comp')
     sys.exit()
+
 
 def comp_eval_bycatch(
         start_time,
