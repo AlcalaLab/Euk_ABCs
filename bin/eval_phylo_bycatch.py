@@ -298,6 +298,7 @@ def summarize_sis_clade(
         best_leaf: str,
         best_dist: float = None,
         leaf_mdn_blens: float = None,
+        top_lwr: float = 1.0,
         delim: str = '_XX_',
         cfg: BycatchConfig = BycatchConfig()) -> tuple:
     '''Walk up to gather at least min_sis_tips unique taxa, stopping early if tightly nested near a tip.'''
@@ -305,7 +306,7 @@ def summarize_sis_clade(
     clear_sis_tip = False
 
     if best_dist is not None and leaf_mdn_blens is not None:
-        if leaf_mdn_blens > 0 and best_dist <= cfg.near_tip_mult * leaf_mdn_blens:
+        if leaf_mdn_blens > 0 and best_dist <= cfg.near_tip_mult * leaf_mdn_blens and top_lwr >= cfg.min_lwr:
             clear_sis_tip = True
 
     if not clear_sis_tip:
@@ -474,6 +475,80 @@ def infer_sister_txmy(
     return consensus_lineage, inferred_rank, shallowest_depth
 
 
+def format_mixed_clades(clades, max_clades: int = 5) -> str:
+    '''Format sorted unique clades at the first non-monophyletic rank, capping at max_clades with (+N_more).'''
+    cleaned = sorted({c.strip() for c in clades if c and c.strip() not in ('None', 'Unknown', 'Unmapped', 'Non-monophyletic')})
+
+    if not cleaned:
+        return 'None'
+
+    if len(cleaned) <= max_clades:
+        return ';'.join(cleaned)
+
+    shown_clades = ';'.join(cleaned[:max_clades])
+    remaining_clades = len(cleaned) - max_clades
+
+    return f'{shown_clades};(+{remaining_clades}_more)'
+
+
+def get_seq_mixed_clades(
+        clade_taxa: str,
+        sister_taxon: str,
+        leaf_txmy_dict: dict,
+        inf_depth: int,
+        max_clades: int = 5) -> str:
+    '''Extract unique clades at the first non-monophyletic rank index (inf_depth), capped at max_clades.'''
+    if inf_depth >= 6:
+        return 'None'
+
+    tips = [t.strip() for t in str(clade_taxa).split(';') if t.strip() and t.strip() not in ('Unknown', 'Unmapped')]
+
+    if not tips and sister_taxon and sister_taxon not in ['Unknown', 'Unmapped']:
+        tips = [sister_taxon]
+
+    clade_set = set()
+
+    for tip in tips:
+        txmy_str = leaf_txmy_dict.get(tip, '')
+
+        if not txmy_str:
+            continue
+
+        ranks = txmy_str.split(';')
+
+        if len(ranks) > inf_depth and check_lineage_rank(ranks[inf_depth]):
+            clade_set.add(ranks[inf_depth].strip())
+
+    return format_mixed_clades(clade_set, max_clades)
+
+
+def resolve_consensus_sister_taxon(
+        sister_taxon: str,
+        clade_taxa: str,
+        consensus_lineage: str,
+        inf_depth: int,
+        leaf_txmy_dict: dict) -> str:
+    '''If Sister_Taxon is an outvoted contaminant tip whose lineage conflicts with the resolved
+    consensus clade (up to inf_depth), return a consensus-matching taxon from Sister_Clade_Taxa.'''
+    if inf_depth <= 0 or sister_taxon not in leaf_txmy_dict:
+        return sister_taxon
+
+    cons_prefix = [r.strip().lower() for r in consensus_lineage.split(';')[:inf_depth]]
+    sis_ranks = [r.strip().lower() for r in leaf_txmy_dict[sister_taxon].split(';')[:inf_depth]]
+
+    if sis_ranks == cons_prefix:
+        return sister_taxon
+
+    for candidate in str(clade_taxa).split(';'):
+        cand = candidate.strip()
+        if cand in leaf_txmy_dict:
+            cand_ranks = [r.strip().lower() for r in leaf_txmy_dict[cand].split(';')[:inf_depth]]
+            if cand_ranks == cons_prefix:
+                return cand
+
+    return sister_taxon
+
+
 def assign_sister_taxonomy(
         phylo_abc_df: pd.DataFrame,
         leaf_txmy_dict: dict,
@@ -482,7 +557,12 @@ def assign_sister_taxonomy(
         cfg: BycatchConfig = BycatchConfig()) -> pd.DataFrame:
     '''Decoupled post-placement taxonomy mapper assigning 6-rank consensus lineages.'''
 
-    txmy_cols = {'Sister_Clade_Txmy': [], 'Inferred_Rank': [], 'Inferred_Rank_Depth': []}
+    txmy_cols = {
+        'Sister_Taxon': [],
+        'Sister_Clade_Txmy': [],
+        'Sister_Mixed_Clades': [],
+        'Inferred_Rank': [],
+        'Inferred_Rank_Depth': []}
 
     for row in phylo_abc_df.itertuples(index=False):
         sister_taxon = getattr(row, 'Sister_Taxon', 'Unknown')
@@ -490,12 +570,11 @@ def assign_sister_taxonomy(
         clade_taxa = getattr(row, 'Sister_Clade_Taxa', 'Unknown')
 
         if sister_taxon in ['Unknown', 'Unmapped'] or pd.isna(best_dist):
+            txmy_cols['Sister_Taxon'].append(sister_taxon)
             txmy_cols['Sister_Clade_Txmy'].append(';'.join(['Non-monophyletic'] * 6))
-
+            txmy_cols['Sister_Mixed_Clades'].append('None')
             txmy_cols['Inferred_Rank'].append('Unmapped')
-
             txmy_cols['Inferred_Rank_Depth'].append(0)
-
             continue
 
         txmy_str, inf_rank, inf_depth = infer_sister_txmy(
@@ -507,7 +586,23 @@ def assign_sister_taxonomy(
             leaf_mdn_blens,
             cfg)
 
+        clean_sis_taxon = resolve_consensus_sister_taxon(
+            sister_taxon,
+            clade_taxa,
+            txmy_str,
+            inf_depth,
+            leaf_txmy_dict)
+
+        const_clades_str = get_seq_mixed_clades(
+            clade_taxa,
+            clean_sis_taxon,
+            leaf_txmy_dict,
+            inf_depth,
+            max_clades=5)
+
+        txmy_cols['Sister_Taxon'].append(clean_sis_taxon)
         txmy_cols['Sister_Clade_Txmy'].append(txmy_str)
+        txmy_cols['Sister_Mixed_Clades'].append(const_clades_str)
         txmy_cols['Inferred_Rank'].append(inf_rank)
         txmy_cols['Inferred_Rank_Depth'].append(inf_depth)
 
@@ -562,8 +657,10 @@ def inferring_sister_clades(
             best_leaf,
             best_dist,
             leaf_mdn_blens,
+            row.Top_LWR,
             delim,
             cfg)
+
 
         clade_lwr = get_clade_lwr(
             edge_lwrs,
@@ -941,6 +1038,11 @@ def classify_query_orf(
     if taxon_bin.lower() in query_ancestors:
         return 'QC_Unresolved', domain_clade, taxon_bin
 
+    # If the target rank itself was Non-monophyletic and required stepping back to a deeper ancestor,
+    # exclude it from Bycatch so uninformative/LBA-prone deep placements do not mislead the GLMM
+    if eval_level != 'Domain' and ranks[rank_idx].strip() == 'Non-monophyletic':
+        return 'QC_Non_Monophyletic', domain_clade, taxon_bin
+
     return 'Bycatch', domain_clade, taxon_bin
 
 
@@ -961,6 +1063,27 @@ def get_summary_info(phylo_abc_df: pd.DataFrame):
         summary_info.append((lineage_smry, place_qual, cons_lng_depth, gf, sis_taxa, sis_taxon))
 
     return summary_info
+
+
+
+def resolve_eval_rank_target(
+        query_lineage_ranks: list,
+        target_idx: int,
+        domain_only_query: bool) -> tuple:
+    '''Resolve target rank index and expected taxon for a per-rank evaluation level,
+    backing off to the nearest populated ancestor rank when an intermediate rank is Unclassified.'''
+
+    if check_lineage_rank(query_lineage_ranks[target_idx]):
+        return target_idx, query_lineage_ranks[target_idx]
+
+    if domain_only_query:
+        return target_idx, 'Unclassified'
+
+    for idx in range(target_idx - 1, 0, -1):
+        if check_lineage_rank(query_lineage_ranks[idx]):
+            return idx, query_lineage_ranks[idx]
+
+    return target_idx, 'Unclassified'
 
 
 def get_query_eval_levels(
@@ -1000,11 +1123,12 @@ def get_query_eval_levels(
         eval_levels = [('Clade_Aware', True, primary_idx, primary_expected)]
 
         for i, j in enumerate(rank_labels):
-            if check_lineage_rank(query_lineage_ranks[i]):
-                eval_levels.append((j, False, i, query_lineage_ranks[i]))
+            resolved_idx, resolved_expected = resolve_eval_rank_target(
+                query_lineage_ranks,
+                i,
+                domain_only_query)
 
-            else:
-                eval_levels.append((j, False, i, 'Unclassified'))
+            eval_levels.append((j, False, resolved_idx, resolved_expected))
 
     else:
         eval_levels = [
@@ -1243,12 +1367,13 @@ def annotate_per_query_bycatch(
         rank_seq_evals: dict,
         is_eukaryotic: bool,
         cfg: BycatchConfig) -> pd.DataFrame:
-    '''Append Confirmed_Bycatch and per-rank Bycatch_Clade_<Rank> columns to phylo_abc_df,
+    '''Append Bycatch_Eval, Confirmed_Bycatch, and per-rank Bycatch_Clade_<Rank> columns to phylo_abc_df,
     keeping Bycatch_Clade_Minor aligned with Metazoa / Fungi fallback resolution.'''
 
     rank_labels = ("Domain", "Deep", "Major", "Minor", "Shallow", "Genus")
     num_rows = len(phylo_abc_df)
 
+    seq_bycatch_eval = ["Unresolved"] * num_rows
     passed_bycatch_thresh = [False] * num_rows
     rank_clade_cols = {f"Bycatch_Clade_{rank}": ["None"] * num_rows for rank in rank_labels}
 
@@ -1259,16 +1384,22 @@ def annotate_per_query_bycatch(
         ranks = parsed_rows[i][0]
         raw_dom = ranks[0].strip() if len(ranks) > 0 and ranks[0] else ""
 
-        ca_cleared = False
+        ca_final = "Unresolved"
         if i < len(ca_seq_bins):
             ca_key = ca_seq_bins[i]
-            ca_cleared = (ca_bin_eval.get((ca_key[1], ca_key[2]), ca_key[0]) == "Bycatch")
+            ca_final = ca_bin_eval.get(ca_key, ca_key[0])
+
+        ca_cleared = (ca_final == "Bycatch")
 
         dom_prok_cleared = False
         if cfg.collapse_prok and is_eukaryotic and raw_dom in ("Archaea", "Bacteria") and i < len(dom_seq_bins):
             dom_key = dom_seq_bins[i]
-            dom_prok_cleared = (dom_bin_eval.get((dom_key[1], dom_key[2]), dom_key[0]) == "Bycatch")
+            dom_final = dom_bin_eval.get(dom_key, dom_key[0])
+            dom_prok_cleared = (dom_final == "Bycatch")
+            ca_final = dom_final
 
+
+        seq_bycatch_eval[i] = ca_final
         passed_bycatch_thresh[i] = bool(ca_cleared or dom_prok_cleared)
 
         for rank_idx, rank_name in enumerate(rank_labels):
@@ -1293,7 +1424,7 @@ def annotate_per_query_bycatch(
                 continue
 
             orig_eval, dom_clade, taxon_bin = seq_bins[i]
-            final_eval = bin_to_final.get((dom_clade, taxon_bin), orig_eval)
+            final_eval = bin_to_final.get((orig_eval, dom_clade, taxon_bin), orig_eval)
 
             prok_at_subrank = (
                 cfg.collapse_prok
@@ -1326,12 +1457,24 @@ def annotate_per_query_bycatch(
 
     annotated_df = phylo_abc_df.copy()
 
+    annotated_df["Bycatch_Eval"] = seq_bycatch_eval
     annotated_df["Confirmed_Bycatch"] = passed_bycatch_thresh
 
     for col_name, values in rank_clade_cols.items():
         annotated_df[col_name] = values
 
-    return annotated_df
+    preferred_order = ["Query_Sequence", "Gene_Family", "Bycatch_Eval", "Confirmed_Bycatch",
+        "Placement_Quality", "Sister_Taxon", "Sister_Clade_Txmy", "Sister_Mixed_Clades",
+        "Inferred_Rank", "Inferred_Rank_Depth", "Bycatch_Clade_Domain", "Bycatch_Clade_Deep",
+        "Bycatch_Clade_Major", "Bycatch_Clade_Minor", "Bycatch_Clade_Shallow",
+        "Bycatch_Clade_Genus", "Top_LWR", "Clade_LWR", "EDPL", "Rel_EDPL", "Sister_Dist",
+        "Blen_Thresh", "Distal_Length", "Pendant_Length", "Top_Edge_Num",
+        "Sister_Seq", "Sister_Clade_Taxa", "Sister_Clade_Seqs"]
+
+    ordered_cols = [col for col in preferred_order if col in annotated_df.columns]
+    remaining_cols = [col for col in annotated_df.columns if col not in ordered_cols]
+
+    return annotated_df[ordered_cols + remaining_cols]
 
 
 def build_long_summary_report(
@@ -1388,7 +1531,7 @@ def build_long_summary_report(
             gf_bycatch_dict,
             cfg)
 
-        bin_to_final = {(dom_clade, taxon_bin): final_eval for final_eval, dom_clade, taxon_bin, _, _ in emitted_rows}
+        bin_to_final = {(final_eval, dom_clade, taxon_bin): final_eval for final_eval, dom_clade, taxon_bin, _, _ in emitted_rows}
 
         rank_seq_evals[eval_level] = (seq_bins, bin_to_final)
 
