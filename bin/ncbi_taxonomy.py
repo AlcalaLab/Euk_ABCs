@@ -46,44 +46,58 @@ def resolve_to_taxid(taxon_name: str, include_species: bool = False, eukaryotic:
     if not parts:
         return None
 
-    # quick check on the name to ensure the functions receive the expected
-    if not include_species and len(parts) >= 2:
-        query_taxon_name = ' '.join(parts[:-1])
+    is_candidatus = parts[0].lower() in ('candidatus', 'ca.')
+    clean_parts = parts[1:] if is_candidatus and len(parts) > 1 else parts
 
+    if not clean_parts:
+        return None
+
+    genus = clean_parts[0]
+    binomial = ' '.join(clean_parts[:2]) if len(clean_parts) >= 2 else genus
+    full_clean = ' '.join(clean_parts)
+
+    candidates = []
+    if include_species:
+        candidates.append(full_clean)
+        if binomial != full_clean:
+            candidates.append(binomial)
+        candidates.append(f'{genus} sp.')
+        if genus not in candidates:
+            candidates.append(genus)
     else:
-        query_taxon_name = ' '.join(parts)
+        candidates.append(genus)
+        if binomial != genus:
+            candidates.append(binomial)
+        if full_clean not in candidates:
+            candidates.append(full_clean)
 
-    taxid_dict = ncbi.get_name_translator([query_taxon_name])
+    if is_candidatus:
+        cand_prefixed = [f'Candidatus {c}' for c in candidates]
+        candidates = cand_prefixed + candidates
 
-    if not taxid_dict and 'Candidatus' in query_taxon_name:
-        stripped_name = query_taxon_name.replace('Candidatus ', '').strip()
+    seen = set()
+    ordered_candidates = []
+    for cand in candidates:
+        if cand and cand not in seen:
+            seen.add(cand)
+            ordered_candidates.append(cand)
 
-        taxid_dict = ncbi.get_name_translator([stripped_name])
+    taxid_dict = ncbi.get_name_translator(ordered_candidates)
 
-        if stripped_name in taxid_dict:
-            query_taxon_name = stripped_name
+    for cand in ordered_candidates:
+        if cand in taxid_dict and taxid_dict[cand]:
+            taxids = taxid_dict[cand]
 
-    # if the genus lookup failed, try the full species string
-    if not taxid_dict and not include_species and len(parts) >= 2:
-        full_name = ' '.join(parts)
-        taxid_dict = ncbi.get_name_translator([full_name])
+            if len(taxids) == 1:
+                return taxids[0]
 
-        if full_name in taxid_dict:
-            query_taxon_name = full_name
+            if eukaryotic:
+                for tid in taxids:
+                    lineage_names = set(ncbi.get_taxid_translator(ncbi.get_lineage(tid)).values())
+                    if 'Eukaryota' in lineage_names:
+                        return tid
 
-    if query_taxon_name in taxid_dict and taxid_dict[query_taxon_name]:
-        taxids = taxid_dict[query_taxon_name]
-
-        if len(taxids) == 1:
             return taxids[0]
-
-        if eukaryotic:
-            for tid in taxids:
-                lineage_names = set(ncbi.get_taxid_translator(ncbi.get_lineage(tid)).values())
-                if 'Eukaryota' in lineage_names:
-                    return tid
-
-        return taxids[0]
 
     return None
 
@@ -97,9 +111,10 @@ def prep_deep_taxonomy(
         'Opisthokonta': 'Opisthokonta', 'Amoebozoa': 'Amoebozoa', 'Apusomonadida': 'Apusomonadida',
         'Breviatea': 'Breviatea', 'Amorphea': 'Amorphea', 'Sar': 'SAR', 'Archaeplastida': 'Archaeplastida',
         'Glaucocystophyceae': 'Archaeplastida', 'Viridiplantae': 'Archaeplastida',
-        'Rhodelphida': 'Archaeplastida', 'Rhodophyta': 'Archaeplastida', 'Excavata': 'Excavata',
-        'Discoba': 'Discoba', 'Metamonada': 'Metamonada', 'Cryptophyceae': 'Cryptista',
-        'Cryptista': 'Cryptista', 'Haptista': 'Haptista', 'CRuMs': 'CRuMs', 'Provora': 'Provora',
+        'Rhodelphida': 'Archaeplastida', 'Rhodelphidia': 'Archaeplastida', 'Rhodelphea': 'Archaeplastida',
+        'Rhodophyta': 'Archaeplastida', 'Excavata': 'Excavata', 'Discoba': 'Discoba',
+        'Metamonada': 'Metamonada', 'Cryptophyceae': 'Cryptista', 'Cryptista': 'Cryptista',
+        'Haptista': 'Haptista', 'CRuMs': 'CRuMs', 'Provora': 'Provora',
         'Hemimastigophora': 'Hemimastigophora', 'Ancyromonadida': 'Ancyromonadida',
         'Malawimonadida': 'Malawimonadida', 'Microheliella': 'Cryptista', 'Palpitomonas': 'Cryptista'}
 
@@ -111,9 +126,10 @@ def prep_deep_taxonomy(
         'Microsporidia': 'Holomycota', 'Discosea': 'Discosea', 'Evosea': 'Evosea',
         'Tubulinea': 'Tubulinea', 'Chloroplastida': 'Chloroplastida', 'Viridiplantae': 'Chloroplastida',
         'Rhodophyta': 'Rhodophyta', 'Glaucocystophyceae': 'Glaucophyta', 'Glaucophyta': 'Glaucophyta',
-        'Rhodelphida': 'Rhodelphida', 'Euglenozoa': 'Euglenozoa', 'Heterolobosea': 'Heterolobosea',
-        'Jakobida': 'Jakobida', 'Parabasalia': 'Parabasalia', 'Fornicata': 'Fornicata',
-        'Preaxostyla': 'Preaxostyla', 'Haptophyta': 'Haptophyta', 'Centroplasthelida': 'Centroplasthelida',
+        'Rhodelphida': 'Rhodelphida', 'Rhodelphidia': 'Rhodelphidia', 'Rhodelphea': 'Rhodelphida',
+        'Euglenozoa': 'Euglenozoa', 'Heterolobosea': 'Heterolobosea', 'Jakobida': 'Jakobida',
+        'Parabasalia': 'Parabasalia', 'Fornicata': 'Fornicata', 'Preaxostyla': 'Preaxostyla',
+        'Haptophyta': 'Haptophyta', 'Centroplasthelida': 'Centroplasthelida',
         'Cryptophyceae': 'Cryptophyceae', 'Katablepharidophyta': 'Katablepharidophyta',
         'Telonemia': 'Telonemia', 'Nebulidia': 'Nebulidia', 'Nibbleridia': 'Nibbleridia',
         'Ancyromonadidae': 'Ancyromonadidae', 'Planomonadidae': 'Planomonadidae'}
@@ -123,6 +139,23 @@ def prep_deep_taxonomy(
         'Filasterea': 'Filasterea', 'Ichthyosporea': 'Ichthyosporea',
         'Pluriformea': 'Pluriformea', 'Fungi': 'Fungi', 'Rotosphaerida': 'Rotosphaerida',
         'Aphelidiomycota': 'Aphelidiomycota', 'Microsporidia': 'Microsporidia'}
+
+    if 'phylum' not in rank_to_names:
+        minor_subclades = {
+            'Dinoflagellata': 'Dinoflagellata', 'Dinophyceae': 'Dinophyceae',
+            'Perkinsozoa': 'Perkinsozoa', 'Colpodellida': 'Colpodellida', 'Chromerida': 'Chromerida',
+            'Oomycota': 'Oomycota', 'Labyrinthulomycetes': 'Labyrinthulomycetes',
+            'Bolidophyceae': 'Bolidophyceae', 'Pelagophyceae': 'Pelagophyceae',
+            'Phaeophyceae': 'Phaeophyceae', 'Chrysophyceae': 'Chrysophyceae',
+            'Xanthophyceae': 'Xanthophyceae', 'Eustigmatophyceae': 'Eustigmatophyceae',
+            'Raphidophyceae': 'Raphidophyceae', 'Synurophyceae': 'Synurophyceae',
+            'Dictyochophyceae': 'Dictyochophyceae', 'Hyphochytriomycetes': 'Hyphochytriomycetes',
+            'Bicosoecida': 'Bicosoecida', 'Blastocystis': 'Blastocystis'}
+
+
+        minor_match = first_lineage_match(all_lineage_names, minor_subclades)
+        if minor_match:
+            rank_to_names['phylum'] = minor_match
 
     if 'domain' in rank_to_names:
         domain = rank_to_names['domain']
@@ -175,10 +208,10 @@ def get_reduced_taxonomy(
         eukaryotic: bool = True) -> str:
 
     if include_species:
-        ranks_to_extract = ['phylum', 'class', 'genus', 'species']
+        ranks_to_extract = ['phylum', 'class', 'order', 'genus', 'species']
 
     else:
-        ranks_to_extract = ['phylum', 'class', 'genus']
+        ranks_to_extract = ['phylum', 'class', 'order', 'genus']
 
     taxid = resolve_to_taxid(taxon_name, include_species=include_species, eukaryotic=eukaryotic)
 
@@ -197,22 +230,50 @@ def get_reduced_taxonomy(
     rank_to_names = {rank: taxid_rank_names[tid] for tid, rank in taxid_rank_levels.items() if rank != 'no rank'}
 
     # replace crappy 'bigrya' class with the order name instead
-    if rank_to_names.get('class') == 'Bigyra' and 'order' in rank_to_names:
+    if (rank_to_names.get('phylum') and rank_to_names.get('phylum') == rank_to_names.get('class') and 'order' in rank_to_names):
         rank_to_names['class'] = rank_to_names['order']
 
     reduced_taxonomy = prep_deep_taxonomy(all_lineage_names, rank_to_names, eukaryotic=eukaryotic)
 
     if reduced_taxonomy[0] in ['Bacteria', 'Archaea']:
-        ranks_to_extract.pop(0)
-        ranks_to_extract.insert(1, 'order')
+        sub_ranks = [rank_to_names.get('class'), rank_to_names.get('order')]
+
+    else:
+        if 'order' not in rank_to_names and rank_to_names.get('class') in all_lineage_names:
+            class_pos = all_lineage_names.index(rank_to_names['class'])
+            stop_ranks = {rank_to_names.get(rank) for rank in ('family', 'genus', 'species') if rank_to_names.get(rank)}
+
+            for rank in all_lineage_names[class_pos + 1:]:
+                if rank not in stop_ranks and not rank.lower().startswith('unclassified'):
+                    rank_to_names['order'] = rank
+                    break
+
+        all_ranks = [rank_to_names.get('phylum'), rank_to_names.get('class'), rank_to_names.get('order')]
+
+        ranks_seen = set()
+        unique_ranks = []
+        for rank in all_ranks:
+            if rank and rank not in ranks_seen:
+                unique_ranks.append(rank)
+                ranks_seen.add(rank)
+
+        unique_ranks.sort(key = lambda x: all_lineage_names.index(x) if x in all_lineage_names else len(all_lineage_names))
+
+        sub_ranks = (unique_ranks + [None, None])[:2]
+
+    tail_ranks = ['genus']
+    if include_species:
+        tail_ranks = ['genus', 'species']
+
+    sub_ranks.extend(rank_to_names.get(rank) for rank in tail_ranks)
 
     last_known_rank = reduced_taxonomy[-1]
 
-    for rank in ranks_to_extract:
-        rank_name = rank_to_names.get(rank)
+    for rank_name in sub_ranks:
         if rank_name:
             reduced_taxonomy.append(rank_name)
             last_known_rank = rank_name
+
         else:
             reduced_taxonomy.append(make_unclassified(last_known_rank))
 
