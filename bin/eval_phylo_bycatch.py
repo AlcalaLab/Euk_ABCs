@@ -890,11 +890,12 @@ def check_target_lineage(
 
     default_clade_ranks = {
         'Amoebozoa': 2, 'Ancyromonadida': 2, 'Apusozoa': 2, 'Breviatea': 2,
-        'Centrohelida': 2, 'Choanoflagellata': 2, 'CRuMs': 2, 'Filasterea': 2,
+        'Centrohelida': 2, 'Choanoflagellata': 3, 'CRuMs': 2, 'Filasterea': 3,
         'Glaucophyta': 2, 'Hemimastigophora': 2, 'Holomycota': 2, 'Holozoa': 2,
-        'Ichthyosporea': 2, 'Malawimonadida': 2, 'Metamonada': 2, 'Picozoa': 2,
-        'Pluriformea': 2, 'Provora': 2, 'Rhodelphidia': 2, 'Rozellomycota': 2,
+        'Ichthyosporea': 3, 'Malawimonadida': 2, 'Metamonada': 2, 'Picozoa': 2,
+        'Pluriformea': 3, 'Provora': 2, 'Rhodelphidia': 2, 'Rozellomycota': 2,
         'Telonemia': 2}
+
 
     domain = lineage_ranks[0]
 
@@ -946,15 +947,21 @@ def infer_taxon_bins(
     if collapse_prok and domain_clade in ('Archaea', 'Bacteria'):
         return domain_clade
 
+    # Only refine Holozoa -> Metazoa or Holomycota -> Fungi when evaluating at Major (rank_idx == 2)
+    # or when Minor (rank_idx == 3) is Unclassified / missing and falls back to Major (idx == 2)
     if (eval_level == 'Clade_Aware'
-            and rank_idx == 3
+            and rank_idx in (2, 3)
             and len(ranks) > 2
             and ranks[2].strip() in ('Holozoa', 'Holomycota')):
-        return refine_opisthokonta(
+        refined = refine_opisthokonta(
             ranks[2].strip(),
             sister_taxa_str,
             sister_taxon,
             txmy_dict)
+        if refined != ranks[2].strip() or rank_idx == 2:
+            return refined
+
+
 
     if check_lineage_rank(ranks[rank_idx]):
         return ranks[rank_idx].strip()
@@ -1366,7 +1373,8 @@ def annotate_per_query_bycatch(
         parsed_rows: list,
         rank_seq_evals: dict,
         is_eukaryotic: bool,
-        cfg: BycatchConfig) -> pd.DataFrame:
+        cfg: BycatchConfig,
+        txmy_dict: dict = None) -> pd.DataFrame:
     '''Append Bycatch_Eval, Confirmed_Bycatch, and per-rank Bycatch_Clade_<Rank> columns to phylo_abc_df,
     keeping Bycatch_Clade_Minor aligned with Metazoa / Fungi fallback resolution.'''
 
@@ -1397,7 +1405,6 @@ def annotate_per_query_bycatch(
             dom_final = dom_bin_eval.get(dom_key, dom_key[0])
             dom_prok_cleared = (dom_final == "Bycatch")
             ca_final = dom_final
-
 
         seq_bycatch_eval[i] = ca_final
         passed_bycatch_thresh[i] = bool(ca_cleared or dom_prok_cleared)
@@ -1434,16 +1441,40 @@ def annotate_per_query_bycatch(
 
             rank_bycatch = (final_eval == "Bycatch") or (prok_at_subrank and dom_prok_cleared)
 
+            # Also populate Bycatch_Clade_Minor as Metazoa / Fungi when Clade_Aware resolved a
+            # cross-phylum metazoan or fungal clade that was Non-monophyletic at strict Minor
+            if (not rank_bycatch
+                    and rank_name == "Minor"
+                    and ca_cleared
+                    and len(ranks) > 2
+                    and ranks[2].strip() in ("Holozoa", "Holomycota")):
+                refined = refine_opisthokonta(
+                    ranks[2].strip(),
+                    parsed_rows[i][4],
+                    parsed_rows[i][5],
+                    txmy_dict)
+                if refined != ranks[2].strip():
+                    rank_clade_cols[col_name][i] = refined
+                    continue
+
             if not rank_bycatch:
                 rank_clade_cols[col_name][i] = "None"
-
                 continue
 
-            # Preserve Metazoa / Fungi kingdom resolution when Minor fell back to Holozoa / Holomycota
-            if rank_name == "Minor" and taxon_bin in ("Metazoa", "Fungi"):
-                rank_clade_cols[col_name][i] = taxon_bin
+            # Collapse Metazoa / Fungi to kingdom level at Minor when all sister tips belong to Metazoa / Fungi
+            if (rank_name == "Minor"
+                    and len(ranks) > 2
+                    and ranks[2].strip() in ("Holozoa", "Holomycota")):
+                refined = refine_opisthokonta(
+                    ranks[2].strip(),
+                    parsed_rows[i][4],
+                    parsed_rows[i][5],
+                    txmy_dict)
+                if refined != ranks[2].strip():
+                    rank_clade_cols[col_name][i] = refined
+                    continue
 
-            elif rank_val == "Non-monophyletic" or taxon_bin == "Non-monophyletic":
+            if rank_val == "Non-monophyletic" or taxon_bin == "Non-monophyletic":
                 rank_clade_cols[col_name][i] = "Non-monophyletic"
 
             elif prok_at_subrank:
@@ -1557,7 +1588,8 @@ def build_long_summary_report(
             parsed_rows,
             rank_seq_evals,
             is_eukaryotic,
-            cfg)
+            cfg,
+            txmy_dict)
 
         return final_long_df, annotated_phylo_df
 
